@@ -21,7 +21,7 @@ const server = http.createServer((req, res) => {
   });
 });
 
-const wss = new WebSocketServer({ server, maxPayload: 8192 });
+const wss = new WebSocketServer({ server, maxPayload: 40000 });
 const banned = uid => ((store['conf/roles'] || {}).banned || []).includes(uid);
 const send = (ws, msg) => ws.readyState === 1 && ws.bufferedAmount < 1e6 && ws.send(JSON.stringify(msg));
 const all = msg => wss.clients.forEach(c => c.uid && send(c, msg));
@@ -33,7 +33,7 @@ wss.on('connection', ws => {
   ws.on('message', raw => {
     const now = Date.now();
     if (now - since > 1000) { since = now; count = 0; }
-    if (++count > 60) return; // freno contra abusos
+    if (++count > 150) return; // freno contra abusos
     let m; try { m = JSON.parse(raw); } catch (e) { return; }
     if (!m || typeof m !== 'object') return;
     if (m.t === 'hello' && !ws.uid) {
@@ -52,6 +52,9 @@ wss.on('connection', ws => {
       if (banned(ws.uid)) return;
       ws.presence = m.presence;
       wss.clients.forEach(c => c !== ws && c.uid && send(c, { t: 'presence', peer: ws.peer, by: ws.uid, presence: ws.presence }));
+    } else if (m.t === 'rtc') { // chat de voz: pasa el mensaje solo al jugador indicado
+      if (banned(ws.uid)) return;
+      wss.clients.forEach(c => c.peer === m.to && send(c, { t: 'rtc', from: ws.peer, data: m.data }));
     } else if (m.t === 'write' && ws.owner) { // solo la creadora guarda vetos, moderadores y donaciones
       const p = String(m.path);
       if (p !== 'conf/roles' && !/^gifts\/[a-z0-9]{1,24}$/.test(p)) return;
