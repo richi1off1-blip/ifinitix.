@@ -56,7 +56,39 @@ const rate = new Map(); // máximo de envíos por minuto
 const slow = (uid, max) => { const now = Date.now(), r = rate.get(uid) || { n: 0, at: now }; if (now - r.at > 60000) { r.n = 0; r.at = now; } r.n++; rate.set(uid, r); return r.n > max; };
 const okUid = u => /^u[0-9a-f]{16}$/.test(String(u));
 const member = async (ws, id) => { const c = ((await get('clans')) || {})[String(id)]; return c && c.members[ws.uid] ? c : null; };
+// Nyx con IA: solo funciona si pones ANTHROPIC_API_KEY en Render (es de pago).
+const AI_KEY = process.env.ANTHROPIC_API_KEY || '';
+let aiDay = '', aiCount = 0;
+const NYX_SYSTEM = `Eres Nyx, la guía del juego IFINITIX: una mujer adulta de estilo gótico, ingeniosa, misteriosa y amable. Hablas español, en 1 a 3 frases cortas, sin emojis ni formato porque tu texto se lee en voz alta. El juego lo pueden usar menores: nada sexual ni romántico, ni groserías. Puedes conversar de otros temas sanos. Si no sabes algo del juego, dilo.
+Datos del juego: se mueve arrastrando el dedo en la mitad izquierda; creces comiendo bolitas y jugadores más pequeños; el botón gris grande te divide hacia donde señalas (en TCT hasta 8 partes); el botón rojo expulsa masa (sirve para dar masa a amigos y empujar pinchos y agujeros); el gris pequeño expulsa más despacio; poderes: imán, bomba, veneno, rayo, unirte, y la botella suelta tu poder; agujeros: el pincho te explota, el rosado te teletransporta, el arcoíris da 300 de masa. El juego principal es la Culebra; también hay bolitas en modo TCT en línea. En la Culebra arrastras para girar, comes orbes para crecer y puedes acelerar. Si la cabeza de alguien toca tu cuerpo, muere y deja comida; si tu cabeza toca el cuerpo de otra, mueres tú. Hay poderes de imán, fantasma, turbo y doble, skins de culebra con editor de colores y una tabla de los mejores. Tocando el nombre de un jugador ves su perfil, lo agregas de amigo o lo retas.`;
 const OPS = {
+  // Tabla de los mejores de la Culebra.
+  async top_put(ws, d) {
+    const m = Math.min(100000, Math.max(0, Math.round(+d.m) || 0)); if (m < 40) return {};
+    if (slow('t' + ws.uid, 20)) return { error: 'Muy rápido' };
+    let sk = 0;
+    if (d.sk && Array.isArray(d.sk.c)) sk = { c: d.sk.c.slice(0, 4).filter(c => /^#[0-9a-f]{6}$/i.test(c)), pat: clean(d.sk.pat, 10), head: clean(d.sk.head, 10) }; else sk = Math.max(0, Math.min(999, +d.sk | 0));
+    const T = (await get('top')) || {}, o = T[ws.uid];
+    T[ws.uid] = { n: clean(d.n, 14), m: Math.max(m, o ? o.m : 0), k: Math.max(Math.min(9999, +d.k | 0), o ? o.k : 0), sk, o: ws.owner ? 1 : 0 };
+    const keep = Object.entries(T).sort((a, b) => b[1].m - a[1].m).slice(0, 100);
+    await put('top', Object.fromEntries(keep)); return {};
+  },
+  async top_get(ws) {
+    const T = (await get('top')) || {};
+    return { list: Object.entries(T).filter(([u]) => !banned(u)).sort((a, b) => b[1].m - a[1].m).slice(0, 50).map(([u, e]) => ({ n: e.n, m: e.m, k: e.k, sk: e.sk, owner: !!e.o, me: u === ws.uid })) };
+  },
+  async nyx(ws, d) {
+    if (!AI_KEY) return { error: 'Sin IA' };
+    const day = new Date().toISOString().slice(0, 10); if (day !== aiDay) { aiDay = day; aiCount = 0; }
+    if (slow('n' + ws.uid, 6) || ++aiCount > 200) return { error: 'Límite' };
+    const msgs = (Array.isArray(d.msgs) ? d.msgs : []).slice(-9).map(m => ({ role: m.role === 'user' ? 'user' : 'assistant', content: String(m.content).slice(0, 400) }));
+    if (!msgs.length || msgs[0].role !== 'user') return { error: 'Vacío' };
+    const r = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', signal: AbortSignal.timeout(10000),
+      headers: { 'x-api-key': AI_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'claude-haiku-5-5', max_tokens: 300, system: NYX_SYSTEM, messages: msgs }) });
+    const j = await r.json(); const text = (j.content || []).filter(c => c.type === 'text').map(c => c.text).join(' ');
+    return text ? { text } : { error: 'Sin respuesta' };
+  },
   async pic_put(ws, d) {
     if (!['ph', 'av'].includes(d.kind) || !okImage(d.data)) return { error: 'Imagen no válida' };
     if (await get('nopic:' + ws.uid)) return { error: 'Un moderador desactivó tus fotos' };
@@ -228,6 +260,7 @@ wss.on('connection', ws => {
       ws.uid = 'u' + crypto.createHash('sha256').update(secret).digest('hex').slice(0, 16);
       ws.peer = crypto.randomBytes(6).toString('hex');
       ws.secret = secret.slice(0, 80);
+      ws.v2 = m.v === 2;
       ws.owner = KEY.length >= 6 && m.key === KEY;
       const { _f, ...pub } = store;
       send(ws, { t: 'welcome', uid: ws.uid, peer: ws.peer, owner: ws.owner, durable: DURABLE, store: pub, founder: founder(ws.uid, ws.owner, m.fd, m.hi) });
@@ -248,6 +281,20 @@ wss.on('connection', ws => {
       if (banned(ws.uid)) return;
       ws.presence = m.presence;
       wss.clients.forEach(c => c !== ws && c.uid && send(c, { t: 'presence', peer: ws.peer, by: ws.uid, presence: ws.presence }));
+    } else if (m.t === 'd' && m.set && typeof m.set === 'object') { // solo lo que cambió
+      if (banned(ws.uid)) return;
+      const del = Array.isArray(m.del) ? m.del.filter(k => typeof k === 'string').slice(0, 60) : [];
+      const p = { ...ws.presence, ...m.set }; for (const k of del) delete p[k];
+      if (Object.keys(p).length > 80 || JSON.stringify(p).length > 40000) return;
+      ws.presence = p;
+      wss.clients.forEach(c => {
+        if (c === ws || !c.uid) return;
+        c.stale = c.stale || new Set();
+        if (c.readyState !== 1 || c.bufferedAmount > 200000) return void c.stale.add(ws.peer); // conexión lenta: luego recibe todo junto
+        if (c.v2 && ws.seen && ws.seen.has(c.peer) && !c.stale.has(ws.peer)) return send(c, { t: 'd', peer: ws.peer, by: ws.uid, set: m.set, del });
+        c.stale.delete(ws.peer); (ws.seen = ws.seen || new Set()).add(c.peer);
+        send(c, { t: 'presence', peer: ws.peer, by: ws.uid, presence: ws.presence });
+      });
     } else if (m.t === 'rtc') { // chat de voz: pasa el mensaje solo al jugador indicado
       if (banned(ws.uid)) return;
       wss.clients.forEach(c => c.peer === m.to && send(c, { t: 'rtc', from: ws.peer, data: m.data }));

@@ -1,4 +1,4 @@
-const C = 'ifinitix-14';
+const C = 'ifinitix-23';
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch', e => {
